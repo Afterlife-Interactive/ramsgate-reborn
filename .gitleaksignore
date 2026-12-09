@@ -1,0 +1,3 @@
+# Known false positives: a made-up key in a unit test and the sample WebSocket nonce from RFC 6455.
+be5a409ea6f6521ade5d6b59b71047c5078f53b3:src-tauri/src/commands/dr_claim.rs:generic-api-key:510
+be5a409ea6f6521ade5d6b59b71047c5078f53b3:src-tauri/src/commands/launch.rs:generic-api-key:398

@@ -258,7 +258,7 @@ npm run test       # Rust tests
 | `build.ps1` | Release-style build script |
 | `docs/` | FAQ, troubleshooting, scope and legal notes |
 | `CHANGELOG.md` | Launcher version history |
-| `.github/` | Issue template and README artwork |
+| `.github/` | CI workflows, Dependabot config, issue and PR templates, README artwork |
 
 This repository is the launcher only. The game server and the game files are not here.
 
