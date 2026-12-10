@@ -351,20 +351,43 @@ pub async fn native_register(
 /// A Discord sign-in this launcher started, and when. A `ramsgatereborn://auth/complete?code=` link is only
 /// accepted while one is pending, so a link from someone else (a web page, a chat message) cannot sign this
 /// launcher into the sender's account (login CSRF). One completion per start.
-static PENDING_DISCORD_LOGIN: Mutex<Option<Instant>> = Mutex::new(None);
+static PENDING_DISCORD_LOGIN: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 const DISCORD_LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
 
-fn mark_discord_login_started() {
+/// A random value that only this launcher process knows. The backend ties the completion code to it, so another
+/// local program that reads the deep link cannot finish the sign-in. shortcut: built from OS-seeded RandomState plus the
+/// clock (about 128 bits of real randomness); move to a CSPRNG crate if one is added for other reasons.
+fn new_login_nonce() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    (0..4)
+        .map(|i| {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u128(nanos ^ i);
+            format!("{:016x}", h.finish())
+        })
+        .collect()
+}
+
+/// Records a started sign-in with the nonce that was sent to the backend.
+fn set_pending_discord_login(nonce: String) {
     if let Ok(mut pending) = PENDING_DISCORD_LOGIN.lock() {
-        *pending = Some(Instant::now());
+        *pending = Some((Instant::now(), nonce));
     }
 }
 
-/// Takes the pending sign-in: true only if one was started within the window.
-fn take_pending_discord_login(now: Instant) -> bool {
+/// The nonce of a sign-in started within the window, left in place.
+fn pending_discord_nonce(now: Instant) -> Option<String> {
+    let pending = PENDING_DISCORD_LOGIN.lock().ok()?;
+    pending.as_ref().filter(|(started, _)| now.duration_since(*started) <= DISCORD_LOGIN_WINDOW).map(|(_, n)| n.clone())
+}
+
+/// Takes the pending sign-in: its nonce, only if one was started within the window.
+fn take_pending_discord_login(now: Instant) -> Option<String> {
     match PENDING_DISCORD_LOGIN.lock() {
-        Ok(mut pending) => matches!(pending.take(), Some(started) if now.duration_since(started) <= DISCORD_LOGIN_WINDOW),
-        Err(_) => false,
+        Ok(mut pending) => pending.take().filter(|(started, _)| now.duration_since(*started) <= DISCORD_LOGIN_WINDOW).map(|(_, nonce)| nonce),
+        Err(_) => None,
     }
 }
 
@@ -373,9 +396,9 @@ pub async fn native_discord_complete(
     app: AppHandle,
     code: String,
 ) -> Result<NativeAccount, String> {
-    if !take_pending_discord_login(Instant::now()) {
+    let Some(nonce) = take_pending_discord_login(Instant::now()) else {
         return Err("This sign-in link was not started from this launcher. Click Sign in with Discord again.".to_string());
-    }
+    };
     run_auth_task(move || {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -383,6 +406,7 @@ pub async fn native_discord_complete(
             code: &'a str,
             device_id: &'a str,
             device_name: &'a str,
+            nonce: &'a str,
         }
         let response = http_client()?
             .post(format!(
@@ -393,6 +417,7 @@ pub async fn native_discord_complete(
                 code: &code,
                 device_id: device_id(),
                 device_name: "Windows PC",
+                nonce: &nonce,
             })
             .send()
             .map_err(|_| "Couldn't complete Discord sign-in.".to_string())?;
@@ -415,12 +440,15 @@ pub async fn native_start_discord_login(app: AppHandle) -> Result<(), String> {
 
         // The admin launcher build tags its start request so the backend returns to its own deep link.
         let variant = option_env!("MYSTPAX_DISCORD_VARIANT");
+        // A second click while a sign-in is pending reuses its nonce, so finishing either browser tab still works.
+        let nonce = pending_discord_nonce(Instant::now()).unwrap_or_else(new_login_nonce);
         let response = http_client()?
             .post(format!("{}/launcher/v1/auth/discord/start", api_base_url()))
             .json(&serde_json::json!({
                 "deviceId": device_id(),
                 "deviceName": "Windows PC",
                 "variant": variant,
+                "nonce": nonce,
             }))
             .send()
             .map_err(|_| "Couldn't start Discord sign-in.".to_string())?;
@@ -430,7 +458,7 @@ pub async fn native_start_discord_login(app: AppHandle) -> Result<(), String> {
         if parsed.scheme() != "https" || parsed.host_str() != Some("discord.com") {
             return Err("Refusing to open a non-Discord URL.".to_string());
         }
-        mark_discord_login_started();
+        set_pending_discord_login(nonce);
         app.opener()
             .open_url(start.authorize_url, None::<&str>)
             .map_err(|_| "Couldn't open Discord in your browser.".to_string())
@@ -446,12 +474,20 @@ mod discord_login_csrf_tests {
     fn completion_needs_a_started_sign_in_and_is_used_once() {
         // Shared static: run the whole sequence in one test.
         let _ = take_pending_discord_login(Instant::now());
-        assert!(!take_pending_discord_login(Instant::now()), "no sign-in started");
-        mark_discord_login_started();
-        assert!(take_pending_discord_login(Instant::now()));
-        assert!(!take_pending_discord_login(Instant::now()), "second link for the same start");
-        mark_discord_login_started();
-        assert!(!take_pending_discord_login(Instant::now() + DISCORD_LOGIN_WINDOW + Duration::from_secs(1)), "expired");
+        assert!(take_pending_discord_login(Instant::now()).is_none(), "no sign-in started");
+        set_pending_discord_login("n1".to_string());
+        assert_eq!(pending_discord_nonce(Instant::now()).as_deref(), Some("n1"), "still pending after a peek");
+        assert_eq!(take_pending_discord_login(Instant::now()).as_deref(), Some("n1"));
+        assert!(take_pending_discord_login(Instant::now()).is_none(), "second link for the same start");
+        set_pending_discord_login("n2".to_string());
+        assert!(take_pending_discord_login(Instant::now() + DISCORD_LOGIN_WINDOW + Duration::from_secs(1)).is_none(), "expired");
+    }
+
+    #[test]
+    fn nonces_are_long_and_differ() {
+        let (a, b) = (new_login_nonce(), new_login_nonce());
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
     }
 }
 
